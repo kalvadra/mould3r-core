@@ -1,0 +1,279 @@
+// RemoteJobRunner.cpp — see RemoteJobRunner.h.
+// httplib.h first: it sets up the Windows headers.
+#ifdef _WIN32
+#  ifndef _WIN32_WINNT
+#    define _WIN32_WINNT 0x0A00
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#endif
+#include "../third_party/httplib/httplib.h"
+
+#include "RemoteJobRunner.h"
+#include "Sha256.h"
+
+#include <chrono>
+#include <cmath>
+#include <fstream>
+#include <mutex>
+#include <system_error>
+#include <thread>
+
+namespace fs = std::filesystem;
+using namespace M3Net;
+using Steady = std::chrono::steady_clock;
+
+namespace
+{
+    double Since(Steady::time_point t) { return std::chrono::duration<double>(Steady::now() - t).count(); }
+
+    // One job's thread and what it shares with the caller. The thread keeps it
+    // alive, so the caller can let go of the job at any moment.
+    struct Work : std::enable_shared_from_this<Work>
+    {
+        std::string   name, host;
+        int           port = 0;
+        SimJob::Type  type = SimJob::Type::MeshTet;
+        SimJob::Files files;
+
+        std::mutex       mu;            // everything below
+        SimJob::Status   status;
+        bool             cancel = false, done = false;
+        Steady::time_point cancelledAt{};
+        httplib::Client* busy = nullptr;   // the connection a Cancel may cut
+
+        explicit Work(const SimJob::Files& f) : files(f) {}
+
+        httplib::Headers Headers() const { return { { kProtocolHeader, std::to_string(kProtocol) } }; }
+        bool Cancelled() { std::lock_guard<std::mutex> l(mu); return cancel; }
+        void Say(const std::string& what)
+        {
+            std::lock_guard<std::mutex> l(mu);
+            status.state = SimJob::State::Pending;
+            status.detail = what;
+        }
+        void Fail(const std::string& why)
+        {
+            std::lock_guard<std::mutex> l(mu);
+            status.state = SimJob::State::Failed;
+            status.detail = why;
+        }
+        void RequestCancel()
+        {
+            std::lock_guard<std::mutex> l(mu);
+            if (cancel || done) return;
+            cancel = true;
+            cancelledAt = Steady::now();
+            if (busy) busy->stop();
+        }
+
+        std::string NoAnswer() const { return name + " isn't answering. Is it switched on, and the server started?"; }
+        // What the server said was wrong, or that it said nothing.
+        std::string Why(const httplib::Result& r) const
+        {
+            if (!r) return NoAnswer();
+            const std::string e = ErrorFromJson(r->body);
+            return name + ": " + (e.empty() ? "unexpected answer (HTTP " + std::to_string(r->status) + ")." : e);
+        }
+
+        void Run()
+        {
+            httplib::Client c(host, port);
+            c.set_connection_timeout(5);
+            c.set_read_timeout(30);
+            c.set_write_timeout(30);
+            c.set_keep_alive(true);
+            c.set_follow_location(false);
+            { std::lock_guard<std::mutex> l(mu); busy = &c; }
+            std::string id;
+            Follow(c, id);
+            { std::lock_guard<std::mutex> l(mu); busy = nullptr; }
+            // Whatever happened, the server needn't keep the job.
+            if (!id.empty())
+            {
+                httplib::Client bye(host, port);
+                bye.set_connection_timeout(2);
+                bye.set_read_timeout(5);
+                bye.Delete("/v1/jobs/" + id, Headers());
+            }
+        }
+
+        void Follow(httplib::Client& c, std::string& id)
+        {
+            // ---- Announce the job --------------------------------------------------
+            Say("Connecting to " + name + "...");
+            JobRequest q;
+            q.type = type;
+            std::error_code ec;
+            q.inputBytes = (uint64_t)fs::file_size(files.in, ec);
+            q.inputSha256 = ec ? std::string() : Sha256::OfFile(files.in);
+            if (q.inputSha256.empty()) return Fail("The job file couldn't be read.");
+            if (Cancelled()) return;
+            std::string error;
+            JobStatus s;
+            httplib::Result r = c.Post("/v1/jobs", Headers(), ToJson(q), "application/json");
+            if (!r || r->status != 201) return Fail(Why(r));
+            if (!FromJson(r->body, s, error)) return Fail(name + ": " + error);
+            id = s.id;
+            const std::string path = "/v1/jobs/" + id;
+
+            // ---- Send the input ----------------------------------------------------
+            {
+                std::ifstream f(files.in, std::ios::binary);
+                std::vector<char> buf(1 << 18);
+                int shown = -1;
+                r = c.Put(path + "/input", Headers(), (size_t)q.inputBytes,
+                    [&](size_t offset, size_t length, httplib::DataSink& sink)
+                    {
+                        if (Cancelled()) return false;
+                        const int pct = (int)(100.0 * (double)offset / (double)q.inputBytes);
+                        if (pct != shown) Say("Sending the job to " + name + "... " + std::to_string(shown = pct) + "%");
+                        const size_t n = std::min(length, buf.size());
+                        f.seekg((std::streamoff)offset);
+                        f.read(buf.data(), (std::streamsize)n);
+                        return (size_t)f.gcount() == n && sink.write(buf.data(), n);
+                    }, "application/octet-stream");
+            }
+            if (Cancelled()) return;
+            if (!r || r->status != 200) return Fail(Why(r));
+
+            // ---- Follow it ---------------------------------------------------------
+            auto heard = Steady::now();
+            for (;;)
+            {
+                if (Cancelled()) return;
+                r = c.Get(path, Headers());
+                if (!r)
+                {
+                    if (Cancelled()) return;
+                    if (Since(heard) > 15.0) return Fail("Lost the connection to " + name + ".");
+                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                    continue;
+                }
+                if (r->status == 404) return id.clear(), Fail(name + " no longer has this job. Was the server restarted?");
+                if (r->status != 200) return Fail(Why(r));
+                if (!FromJson(r->body, s, error)) return Fail(name + ": " + error);
+                heard = Steady::now();
+                if (s.stage == Stage::Queued)
+                    Say("Waiting for " + name + (s.ahead > 0 ? " (" + std::to_string(s.ahead) + (s.ahead == 1 ? " job ahead)" : " jobs ahead)") : std::string()) + "...");
+                else if (s.stage == Stage::Running)
+                {
+                    std::lock_guard<std::mutex> l(mu);
+                    status.state = SimJob::State::Running;
+                    status.fraction = s.fraction;
+                    status.simTimeS = s.simTimeS;
+                    status.detail.clear();
+                }
+                else if (Ended(s.stage)) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+            { std::lock_guard<std::mutex> l(mu); status.exitCode = s.exitCode; status.fraction = s.fraction; status.simTimeS = s.simTimeS; }
+            if (s.stage != Stage::Finished)
+                return Fail(name + ": " + (!s.detail.empty() ? s.detail : std::string("The job was cancelled on the server.")));
+
+            // ---- Fetch the output ----------------------------------------------------
+            const fs::path part = fs::path(files.out) += ".part";
+            Sha256 hash;
+            uint64_t got = 0;
+            bool disk = true;
+            {
+                std::ofstream f(part, std::ios::binary | std::ios::trunc);
+                int shown = -1;
+                r = c.Get(path + "/result", Headers(),
+                    [&](const httplib::Response& head) { return head.status == 200; },
+                    [&](const char* d, size_t n)
+                    {
+                        got += n;
+                        if (got > s.resultBytes || Cancelled()) return false;
+                        hash.Add(d, n);
+                        f.write(d, (std::streamsize)n);
+                        const int pct = (int)(100.0 * (double)got / (double)s.resultBytes);
+                        if (pct != shown) Say("Fetching the result from " + name + "... " + std::to_string(shown = pct) + "%");
+                        return disk = (bool)f;
+                    });
+                f.close();
+                disk = disk && (bool)f;
+            }
+            if (Cancelled()) return;
+            if (!disk) return Fail("The result couldn't be stored (disk full?).");
+            if (!r || r->status != 200 || got != s.resultBytes || hash.Hex() != s.resultSha256)
+                return Fail("The result didn't arrive whole from " + name + ".");
+            fs::rename(part, files.out, ec);
+            if (ec) return Fail("The result couldn't be stored: " + ec.message());
+            std::lock_guard<std::mutex> l(mu);
+            status.state = SimJob::State::Finished;
+            status.detail.clear();
+        }
+    };
+
+    class RemoteJob : public SimJob::Job
+    {
+    public:
+        explicit RemoteJob(std::shared_ptr<Work> w) : m_w(std::move(w)) {}
+        ~RemoteJob() override { m_w->RequestCancel(); }
+
+        SimJob::Status Poll() override
+        {
+            std::lock_guard<std::mutex> l(m_w->mu);
+            if (SimJob::Ended(m_last.state)) return m_last;
+            m_last = m_w->status;
+            if (m_w->cancel)
+            {
+                // Once its thread is done with the files; or after 2 s, regardless.
+                const bool gone = m_w->done || Since(m_w->cancelledAt) > 2.0;
+                m_last.state = gone ? SimJob::State::Cancelled : SimJob::State::Pending;
+                m_last.detail.clear();
+            }
+            else if (SimJob::Ended(m_last.state) && !m_w->done)
+                m_last.state = SimJob::State::Pending;   // still letting go of the files
+            return m_last;
+        }
+        void Cancel() override { m_w->RequestCancel(); }
+
+    private:
+        std::shared_ptr<Work> m_w;
+        SimJob::Status m_last;
+    };
+}
+
+std::unique_ptr<SimJob::Job> RemoteJobRunner::Start(SimJob::Type type, const SimJob::Files& files, std::string& error)
+{
+    auto w = std::make_shared<Work>(files);
+    w->name = m_name;
+    w->host = m_host;
+    w->port = m_port;
+    w->type = type;
+    w->status.detail = "Connecting to " + m_name + "...";
+    try
+    {
+        std::thread([w]
+        {
+            try { w->Run(); }
+            catch (const std::exception& e) { w->Fail(std::string("The job couldn't be sent: ") + e.what()); }
+            std::lock_guard<std::mutex> l(w->mu);
+            w->busy = nullptr;
+            w->done = true;
+        }).detach();
+    }
+    catch (const std::system_error&)
+    {
+        error = "Couldn't start the job: too many threads.";
+        return nullptr;
+    }
+    return std::make_unique<RemoteJob>(std::move(w));
+}
+
+bool RemoteJobRunner::Ask(const std::string& host, int port, ServerInfo& info, std::string& error)
+{
+    httplib::Client c(host, port);
+    c.set_connection_timeout(2);
+    c.set_read_timeout(3);
+    const httplib::Result r = c.Get("/v1/info");
+    if (!r) { error = "Nothing is answering there."; return false; }
+    if (r->status != 200 || !FromJson(r->body, info, error)) { if (error.empty()) error = "That isn't a Mould3r server."; return false; }
+    if (info.protocol == kProtocol) return true;
+    error = std::string(info.protocol > kProtocol ? "The server is newer than this Mould3r: update Mould3r."
+                                                  : "The server is older than this Mould3r: update the server.");
+    return false;
+}

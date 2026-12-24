@@ -1,0 +1,4 @@
+cpp-httplib v0.72.0 (573302761d94ac186b892938e112fec4e337f6da)
+https://github.com/yhirose/cpp-httplib
+Only m3net/JobServer.cpp and m3net/RemoteJobRunner.cpp include it. Check its security
+advisories and update it regularly: replace httplib.h, run the tests.

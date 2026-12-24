@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup Label="Globals">
+    <MSBuildAllProjects Condition="'$(MSBuildVersion)' == '' Or '$(MSBuildVersion)' &lt; '16.0'">$(MSBuildAllProjects);$(MSBuildThisFileFullPath)</MSBuildAllProjects>
+    <HasSharedItems>true</HasSharedItems>
+    <ItemsProjectGuid>{5b1f6a52-6a0e-4d0b-9a57-0f2c8f0f3a11}</ItemsProjectGuid>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(MSBuildThisFileDirectory);$(MSBuildThisFileDirectory)..\third_party\amgcl</AdditionalIncludeDirectories>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="$(MSBuildThisFileDirectory)FeedNetwork.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)Fill3DJob.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)Flow3DFill.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)GapThermal.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)LocalJobRunner.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)MeshWorker.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)SampleJob.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)SimJob.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)TetMeshJob.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)VolumeBoundary.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="$(MSBuildThisFileDirectory)FeedNetwork.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)Fill3DJob.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)Flow3DFill.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)GapThermal.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)JobIO.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)LocalJobRunner.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)MeshGrid.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)MeshWorker.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)SampleJob.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)SimJob.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)TestMaterial.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)TetMeshJob.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)VolumeBoundary.h" />
+  </ItemGroup>
+</Project>
