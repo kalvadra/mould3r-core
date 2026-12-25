@@ -15,7 +15,8 @@
 // Every connection is encrypted, and must show the certificate the server was
 // paired with before anything is sent on it.
 //
-// For now `host` is this PC (see JobServer). No wx.
+// A dropped connection is tried again for two minutes before a job is given up.
+// No wx.
 // ===========================================================================
 
 #include <string>

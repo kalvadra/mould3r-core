@@ -18,7 +18,8 @@
 // program that sent it. Our own identity counts as paired, for the window's
 // test job.
 //
-// THIS PC ONLY, still: it listens on 127.0.0.1 and nowhere else.
+// WHERE: on 127.0.0.1 alone, or (Options::network) on every network this PC is
+// on, where apps then also find it by themselves (Discovery.h).
 //
 // All public functions are safe from any thread. No wx.
 // ===========================================================================
@@ -45,6 +46,7 @@ public:
         std::string           name = "Mould3r server";
         std::string           version = "0";
         int                   port = M3Net::kDefaultPort;   // 0: any free one
+        bool                  network = false;              // accept other PCs too
         std::vector<SimJob::Type> types = { SimJob::Type::MeshTet, SimJob::Type::Fill3D };   // what it offers
         std::shared_ptr<const Identity> identity;           // ours (required)
         std::shared_ptr<PeerList>       peers;              // who is paired (required)

@@ -17,6 +17,10 @@ using Steady = std::chrono::steady_clock;
 
 namespace
 {
+    // How long a server may be out of reach (Wi-Fi, a cable, a VPN reconnecting)
+    // before we give its job up. It goes on with the job meanwhile.
+    constexpr double kLostSeconds = 120.0;
+
     double Since(Steady::time_point t) { return std::chrono::duration<double>(Steady::now() - t).count(); }
 
     // One job's thread and what it shares with the caller. The thread keeps it
@@ -62,6 +66,10 @@ namespace
         }
 
         std::string NoAnswer() const { return name + " isn't answering. Is it switched on, and the server started?"; }
+        std::string Lost(const httplib::Result& r) const
+        {
+            return r.error() == httplib::Error::SSLServerVerification ? Why(r) : "Lost the connection to " + name + ".";
+        }
         // What the server said was wrong, or that it said nothing.
         std::string Why(const httplib::Result& r) const
         {
@@ -142,7 +150,9 @@ namespace
                 if (!r)
                 {
                     if (Cancelled()) return;
-                    if (Since(heard) > 15.0) return Fail("Lost the connection to " + name + ".");
+                    // Someone else there now: nothing to wait for.
+                    if (Since(heard) > kLostSeconds || r.error() == httplib::Error::SSLServerVerification) return Fail(Lost(r));
+                    if (Since(heard) > 3.0) Say("Lost the connection to " + name + ", trying again...");
                     std::this_thread::sleep_for(std::chrono::milliseconds(500));
                     continue;
                 }
@@ -172,13 +182,18 @@ namespace
             Sha256 hash;
             uint64_t got = 0;
             bool disk = true;
+            heard = Steady::now();
+            for (;;)   // from the start again if the connection drops
             {
+                got = 0;
+                hash = Sha256();
                 std::ofstream f(part, std::ios::binary | std::ios::trunc);
                 int shown = -1;
                 r = c.Get(path + "/result", Headers(),
                     [&](const httplib::Response& head) { return head.status == 200; },
                     [&](const char* d, size_t n)
                     {
+                        heard = Steady::now();
                         got += n;
                         if (got > s.resultBytes || Cancelled()) return false;
                         hash.Add(d, n);
@@ -189,6 +204,10 @@ namespace
                     });
                 f.close();
                 disk = disk && (bool)f;
+                if (r || !disk || Cancelled() || got > s.resultBytes) break;
+                if (Since(heard) > kLostSeconds || r.error() == httplib::Error::SSLServerVerification) return Fail(Lost(r));
+                Say("Lost the connection to " + name + ", trying again...");
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
             }
             if (Cancelled()) return;
             if (!disk) return Fail("The result couldn't be stored (disk full?).");

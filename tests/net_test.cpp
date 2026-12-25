@@ -15,6 +15,7 @@
 #include <thread>
 
 #include "Fill3DJob.h"
+#include "Discovery.h"
 #include "JobServer.h"
 #include "LocalJobRunner.h"
 #include "MeshWorker.h"
@@ -280,6 +281,39 @@ int main(int argc, char** argv)
         const auto wr = pinned->Get("/info");
         Check(!wr && wr.error() == httplib::Error::SSLServerVerification, "another certificate than expected ends the connection");
     }
+    // ---- Finding servers, and one that other PCs may use
+    {
+        std::string host;
+        int p = 0;
+        Check(ReadAddress(" 192.168.1.20 ", host, p) && host == "192.168.1.20" && p == kDefaultPort, "an address");
+        Check(ReadAddress("Workshop-PC.lan:5000", host, p) && host == "Workshop-PC.lan" && p == 5000, "a name with a port");
+        for (const char* bad : { "", " ", ":1", "a:", "a:0", "a:65536", "a:1x", "1.2.3", "1.2.3.400", "a b", "http://a", "a/b", "-a", "::1", "a:1:2" })
+            Check(!ReadAddress(bad, host, p), std::string("not an address: ") + bad);
+
+        const int udp = 42790;
+        Check(FindServers(200, udp).empty(), "nobody to find");
+        const std::string name = "J\u00f6rgs \"Werkstatt\"";
+        auto a = Announcer::Start(name, 5001, me->Fingerprint(), err, udp);
+        Check(a != nullptr, "announcing " + err);
+        std::string second;
+        Check(!Announcer::Start("B", 5002, me->Fingerprint(), second, udp), "one per port: " + second);
+        const auto found = FindServers(400, udp);
+        Check(found.size() == 1 && found[0].name == name && found[0].port == 5001 && found[0].fingerprint == me->Fingerprint() &&
+              found[0].thisPC && found[0].host == "127.0.0.1", "found, once, as this PC's");
+        a.reset();
+        Check(FindServers(200, udp).empty(), "and gone again");
+
+        JobServer::Options wide = opt;
+        wide.network = true;
+        wide.folder = dir / "wide";
+        JobServer open(here, wide);
+        Check(open.Start(err), "a server for the network " + err);
+        const auto nics = Nics();
+        for (const Nic& n : nics)
+            Check(RemoteJobRunner::Ask(*me, n.address, open.Port(), info, fp, err) == Answer::Ok && fp == serverId->Fingerprint(), "answers at " + n.address);
+        if (!nics.empty())
+            Check(RemoteJobRunner::Ask(*me, nics[0].address, port, info, fp, err) == Answer::Nobody, "the other one doesn't");
+    }
     // ---- A server from before encryption
     {
         httplib::Server v1;
@@ -408,7 +442,6 @@ int main(int argc, char** argv)
         Check(post(good + std::string(100000, ' '), ours) == 413, "an endless message refused");
         Check(post(good, {}) == 400, "a request without our header refused");
         Check(post(good, { { kProtocolHeader, "2" }, { "Origin", "https://example.com" } }) == 403, "a web page refused");
-        Check(post(good, { { kProtocolHeader, "2" }, { "Host", "evil.example:" + std::to_string(port) } }) == 403, "another host name refused");
         auto r = h.Get("/jobs/" + std::string(32, '0'), ours);
         Check(r && r->status == 404, "a job that isn't there");
         r = h.Get("/jobs/..%2f..%2fetc%2fpasswd", ours);

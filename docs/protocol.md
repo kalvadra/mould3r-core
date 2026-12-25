@@ -4,10 +4,9 @@ HTTP/1.1 with JSON messages, over TLS 1.3. The code that builds and reads every 
 
 ## Rules for every request
 
-- The server listens on `127.0.0.1` only, port 42710 unless changed.
+- The server listens on port 42710 unless changed: on `127.0.0.1` alone, or on all networks of its PC if its owner allows other PCs.
 - Both sides show a certificate they made themselves (P-256). No certificate authority is involved: each side goes by the SHA-256 fingerprint of the other's certificate. An app sends nothing until the server has shown the certificate it was paired with.
 - A program that isn't paired can use only `GET /info` and `POST /pair`. Anything else is answered with 401.
-- `Host` must be `127.0.0.1` or `localhost`, with the port.
 - Every request except `GET /info` carries `X-Mould3r-Protocol: 2`.
 - Requests from web pages (with an `Origin` header) are refused.
 - A message with a missing, unknown or out-of-range field is refused.
@@ -96,3 +95,19 @@ These are the only types. Nothing in a request names a program, a command or a p
 | Keeping a result nobody fetched | 1 hour |
 
 Stopping the server cancels its jobs and deletes their files.
+
+## Finding servers
+
+An app sends a UDP packet to port 42710 of each network's broadcast address, and of `127.0.0.1`:
+
+```json
+{ "mould3r": "find", "id": "16 hex digits" }
+```
+
+It is padded with spaces to exactly 512 bytes. A server that allows other PCs answers the sender with one packet, never longer than the question:
+
+```json
+{ "mould3r": "server", "id": "the same", "name": "Workshop PC", "port": 42710, "fingerprint": "64 hex digits" }
+```
+
+An answer is only a hint, as anyone on the network can send one. Who the server is shows in the certificate it connects with. Networks don't pass broadcasts on to other networks or VPNs, so servers there are reached by typing their address.

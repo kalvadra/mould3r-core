@@ -11,6 +11,7 @@
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="$(MSBuildThisFileDirectory)Discovery.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)Identity.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)Pairing.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)JobServer.cpp">
@@ -23,6 +24,7 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)Sha256.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="$(MSBuildThisFileDirectory)Discovery.h" />
     <ClInclude Include="$(MSBuildThisFileDirectory)Http.h" />
     <ClInclude Include="$(MSBuildThisFileDirectory)Identity.h" />
     <ClInclude Include="$(MSBuildThisFileDirectory)Pairing.h" />

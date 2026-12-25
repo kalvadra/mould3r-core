@@ -5,7 +5,7 @@ The code that [Mould3r](https://github.com/kalvadra/mould3r-alpha) and the [comp
 | Folder | What it is |
 |---|---|
 | `m3sim` | The 3D simulation: mesh and fill job files, the fill solver, and `SimJob`, the one way to run a job |
-| `m3net` | The network side: `JobServer` takes jobs, `RemoteJobRunner` sends them, over encrypted connections between paired programs (`Identity`, `Pairing`) |
+| `m3net` | The network side: `JobServer` takes jobs, `RemoteJobRunner` sends them, over encrypted connections between paired programs (`Identity`, `Pairing`); `Discovery` finds servers on the network |
 | `third_party` | AMGCL, cpp-httplib, and the build of the fTetWild mesher (`m3tetmesh`) |
 | `tests` | `fill_job_test` and `net_test` |
 | `docs` | The network protocol |

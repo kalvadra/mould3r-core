@@ -1,6 +1,7 @@
 // JobServer.cpp — see JobServer.h.
 #include "Http.h"   // first: it sets up the Windows headers
 
+#include "Discovery.h"
 #include "JobServer.h"
 #include "Sha256.h"
 
@@ -89,6 +90,7 @@ struct JobServer::Impl
 
     std::mutex startStop;              // one Start / Stop at a time
     std::unique_ptr<httplib::Server> http;
+    std::unique_ptr<Announcer> announcer;
     std::thread listener, queue;
 
     Impl(SimJob::Runner& r, Options o) : runner(r), opt(std::move(o))
@@ -152,10 +154,6 @@ struct JobServer::Impl
     httplib::Server::HandlerResponse Gate(const httplib::Request& req, httplib::Response& res)
     {
         const auto handled = httplib::Server::HandlerResponse::Handled;
-        const std::string host = req.get_header_value("Host");
-        const std::string p = ":" + std::to_string(port);
-        if (host != "127.0.0.1" + p && host != "localhost" + p)
-            return Refuse(res, 403, "This server only answers to this PC."), handled;
         if (req.has_header("Origin") || req.has_header("Sec-Fetch-Site"))   // browsers send these
             return Refuse(res, 403, "Web pages can't use this server."), handled;
         const bool info = req.path == "/info";   // answers any version, so that they can tell
@@ -531,8 +529,8 @@ struct JobServer::Impl
             r.status = 204;
         });
 
-        const int got = opt.port == 0 ? svr->bind_to_any_port("127.0.0.1")
-                                      : svr->bind_to_port("127.0.0.1", opt.port) ? opt.port : -1;
+        const char* where = opt.network ? "0.0.0.0" : "127.0.0.1";
+        const int got = opt.port == 0 ? svr->bind_to_any_port(where) : svr->bind_to_port(where, opt.port) ? opt.port : -1;
         if (got <= 0)
         {
             error = "Port " + std::to_string(opt.port) + " is already in use on this PC. Is the server already running?";
@@ -554,7 +552,13 @@ struct JobServer::Impl
         listener = std::thread([this] { http->listen_after_bind(); });
         queue = std::thread([this] { RunQueue(); });
         http->wait_until_ready();
-        Log("Server started on 127.0.0.1:" + std::to_string(got) + " (this PC only, encrypted)");
+        Log("Server started on port " + std::to_string(got) + (opt.network ? ", for this PC and others on its networks" : ", for this PC only"));
+        if (opt.network)
+        {
+            std::string why;
+            announcer = Announcer::Start(opt.name, got, opt.identity->Fingerprint(), why);
+            if (!announcer) Log("Apps can't find this server by themselves (" + why + "), but they can connect to its address");
+        }
         return true;
     }
 
@@ -568,6 +572,7 @@ struct JobServer::Impl
             code.clear();
         }
         wake.notify_all();
+        announcer.reset();
         queue.join();        // ends the running job first
         http->stop();
         listener.join();     // and every request being answered

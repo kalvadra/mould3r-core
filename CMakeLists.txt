@@ -28,7 +28,7 @@ if(OpenMP_CXX_FOUND)
     target_link_libraries(m3core PUBLIC OpenMP::OpenMP_CXX)
 endif()
 if(WIN32)
-    target_link_libraries(m3core PUBLIC ws2_32 crypt32)
+    target_link_libraries(m3core PUBLIC ws2_32 crypt32 iphlpapi)
 endif()
 
 if(NOT PROJECT_IS_TOP_LEVEL)
