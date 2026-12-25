@@ -11,6 +11,8 @@
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="$(MSBuildThisFileDirectory)Identity.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)Pairing.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)JobServer.cpp">
       <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
@@ -21,6 +23,9 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)Sha256.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="$(MSBuildThisFileDirectory)Http.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)Identity.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)Pairing.h" />
     <ClInclude Include="$(MSBuildThisFileDirectory)JobServer.h" />
     <ClInclude Include="$(MSBuildThisFileDirectory)Protocol.h" />
     <ClInclude Include="$(MSBuildThisFileDirectory)RemoteJobRunner.h" />

@@ -15,11 +15,6 @@ namespace M3Net
         constexpr Stage kStages[] = { Stage::AwaitingInput, Stage::Queued, Stage::Running,
                                       Stage::Finished, Stage::Cancelled, Stage::Failed };
 
-        bool IsHash(const std::string& s)
-        {
-            return s.size() == 64 && s.find_first_not_of("0123456789abcdef") == std::string::npos;
-        }
-
         // Text from outside may hold bytes that aren't UTF-8 (a system message,
         // a path): replace those rather than throw.
         std::string Dump(const json& j) { return j.dump(-1, ' ', false, json::error_handler_t::replace); }
@@ -110,6 +105,24 @@ namespace M3Net
         constexpr int64_t kMaxBytes = (int64_t)1 << 50;
     }
 
+    bool IsHash(const std::string& s)
+    {
+        return s.size() == 64 && s.find_first_not_of("0123456789abcdef") == std::string::npos;
+    }
+
+    std::string CleanName(const std::string& name)
+    {
+        std::string s;
+        for (char c : name) if ((unsigned char)c >= 32 && c != 127) s += c;
+        if (s.size() > kMaxName)
+        {
+            size_t n = kMaxName;
+            while (n && ((unsigned char)s[n] & 0xC0) == 0x80) --n;   // not in the middle of a letter
+            s.resize(n);
+        }
+        return s;
+    }
+
     const char* Name(Stage s)
     {
         switch (s)
@@ -126,7 +139,11 @@ namespace M3Net
 
     std::string ToJson(const ServerInfo& v)
     {
-        return Dump({ { "protocol", v.protocol }, { "name", v.name }, { "version", v.version }, { "jobs", v.jobs } });
+        return Dump({ { "protocol", v.protocol }, { "name", v.name }, { "version", v.version }, { "jobs", v.jobs }, { "paired", v.paired } });
+    }
+    std::string ToJson(const PairMessage& v)
+    {
+        return Dump({ { "protocol", kProtocol }, { "name", v.name }, { "proof", v.proof } });
     }
     std::string ToJson(const JobRequest& v)
     {
@@ -155,10 +172,23 @@ namespace M3Net
         }
         v.protocol = j["protocol"].get<int>();
         for (auto [key, to] : { std::pair{ "name", &v.name }, std::pair{ "version", &v.version } })
-            if (j.contains(key) && j[key].is_string()) *to = j[key].get<std::string>().substr(0, 100);
+            if (j.contains(key) && j[key].is_string()) *to = CleanName(j[key].get<std::string>());
         if (j.contains("jobs") && j["jobs"].is_array())
             for (const json& s : j["jobs"]) if (s.is_string()) v.jobs.push_back(s.get<std::string>());
+        if (j.contains("paired") && j["paired"].is_boolean()) v.paired = j["paired"].get<bool>();
         return true;
+    }
+
+    bool FromJson(const std::string& text, PairMessage& v, std::string& error)
+    {
+        v = PairMessage{};
+        Fields f(text, error);
+        GetProtocol(f);
+        f.Get("name", v.name, kMaxName);
+        f.Get("proof", v.proof, 64);
+        if (f.ok() && (v.name.empty() || CleanName(v.name) != v.name)) f.Bad("name", "isn't one that can be shown");
+        if (f.ok() && !IsHash(v.proof)) f.Bad("proof", "isn't an HMAC-SHA-256");
+        return f.Done();
     }
 
     bool FromJson(const std::string& text, JobRequest& v, std::string& error)

@@ -5,7 +5,7 @@ The code that [Mould3r](https://github.com/kalvadra/mould3r-alpha) and the [comp
 | Folder | What it is |
 |---|---|
 | `m3sim` | The 3D simulation: mesh and fill job files, the fill solver, and `SimJob`, the one way to run a job |
-| `m3net` | The network side: `JobServer` takes jobs, `RemoteJobRunner` sends them |
+| `m3net` | The network side: `JobServer` takes jobs, `RemoteJobRunner` sends them, over encrypted connections between paired programs (`Identity`, `Pairing`) |
 | `third_party` | AMGCL, cpp-httplib, and the build of the fTetWild mesher (`m3tetmesh`) |
 | `tests` | `fill_job_test` and `net_test` |
 | `docs` | The network protocol |
@@ -14,7 +14,7 @@ There is no UI code here: no wxWidgets, OpenGL or OpenCASCADE.
 
 ## Using it in a Visual Studio project
 
-Import `m3sim\m3sim.vcxitems` and `m3net\m3net.vcxitems` in the project's `Shared` import group. The files compile as part of the project, with its own settings and vcpkg packages. It needs `glm`, `eigen3` and `nlohmann-json`. For the mesher, also import `third_party\m3tetmesh\m3tetmesh.props` after the project's own item definitions.
+Import `m3sim\m3sim.vcxitems` and `m3net\m3net.vcxitems` in the project's `Shared` import group. The files compile as part of the project, with its own settings and vcpkg packages. It needs `glm`, `eigen3`, `nlohmann-json` and `openssl` (3.0 or newer). For the mesher, also import `third_party\m3tetmesh\m3tetmesh.props` after the project's own item definitions.
 
 New `.cpp` or `.h` files must be added to the `.vcxitems` file of their folder.
 

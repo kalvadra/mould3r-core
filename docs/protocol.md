@@ -1,12 +1,14 @@
-# Server protocol, version 1
+# Server protocol, version 2
 
-HTTP/1.1 with JSON messages. The code that builds and reads every message is `m3net/Protocol.cpp`.
+HTTP/1.1 with JSON messages, over TLS 1.3. The code that builds and reads every message is `m3net/Protocol.cpp`.
 
 ## Rules for every request
 
-- The server listens on `127.0.0.1` only, port 42710 unless changed. There is no encryption yet, so it must not be exposed beyond this PC.
+- The server listens on `127.0.0.1` only, port 42710 unless changed.
+- Both sides show a certificate they made themselves (P-256). No certificate authority is involved: each side goes by the SHA-256 fingerprint of the other's certificate. An app sends nothing until the server has shown the certificate it was paired with.
+- A program that isn't paired can use only `GET /info` and `POST /pair`. Anything else is answered with 401.
 - `Host` must be `127.0.0.1` or `localhost`, with the port.
-- Every request except `GET /v1/info` carries `X-Mould3r-Protocol: 1`.
+- Every request except `GET /info` carries `X-Mould3r-Protocol: 2`.
 - Requests from web pages (with an `Origin` header) are refused.
 - A message with a missing, unknown or out-of-range field is refused.
 
@@ -16,27 +18,50 @@ Errors come back as `{"error": "a sentence for the user"}` with a 4xx or 5xx sta
 
 | Request | What it does | Answer |
 |---|---|---|
-| `GET /v1/info` | Who is this server? | 200, server info |
-| `POST /v1/jobs` | Announce a job | 201, job status |
-| `PUT /v1/jobs/{id}/input` | Send its input file | 200, job status |
-| `GET /v1/jobs/{id}` | How is it going? | 200, job status |
-| `GET /v1/jobs/{id}/result` | Fetch the output file | 200, the file |
-| `DELETE /v1/jobs/{id}` | Cancel it if it isn't over, and forget it | 204 |
+| `GET /info` | Who is this server? | 200, server info |
+| `POST /pair` | Pair with a code | 200, the server's proof |
+| `POST /jobs` | Announce a job | 201, job status |
+| `PUT /jobs/{id}/input` | Send its input file | 200, job status |
+| `GET /jobs/{id}` | How is it going? | 200, job status |
+| `GET /jobs/{id}/result` | Fetch the output file | 200, the file |
+| `DELETE /jobs/{id}` | Cancel it if it isn't over, and forget it | 204 |
+
+A job can only be seen by the program that sent it. For any other, it isn't there (404).
 
 A client asks for the status a few times a second while it waits.
 
 ### Server info
 
 ```json
-{ "protocol": 1, "name": "Workshop PC", "version": "0.1.0", "jobs": ["mesh.tet", "flow.fill3d"] }
+{ "protocol": 2, "name": "Workshop PC", "version": "0.1.0", "jobs": ["mesh.tet", "flow.fill3d"], "paired": false }
 ```
 
-`jobs` lists what this server runs. `mesh.tet` is absent when it was built without the mesher.
+`jobs` lists what this server runs. `mesh.tet` is absent when it was built without the mesher. `paired` is about whoever is asking. Until the app has checked the certificate's fingerprint, nothing here is more than a claim.
+
+### Pairing
+
+The server's owner asks for a code, and types it into the app. The code has 16 characters from `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, which is 80 random bits, written `7K3M-Q9TD-X2VB-84HN`. It works once, for five minutes, and five wrong attempts end it.
+
+The code is never sent. The app sends a proof that it knows it, and the server answers with its own, in the same form:
+
+```json
+{ "protocol": 2, "name": "Drawing PC", "proof": "64 hex digits" }
+```
+
+A proof is the HMAC-SHA-256, keyed with the code as written above, of these lines joined by line feeds:
+
+1. `mould3r pairing 1`
+2. `app` or `server`: who made this proof
+3. The fingerprint of the server's certificate
+4. The fingerprint of the app's certificate
+5. The name in the message
+
+Each side uses the certificates of the connection it is on. Someone in between would have to show certificates of their own, so the proofs they pass on would not match. Each side then keeps the other's fingerprint. A wrong or missing code is answered with 403.
 
 ### Announcing a job
 
 ```json
-{ "protocol": 1, "type": "flow.fill3d", "inputBytes": 1437840, "inputSha256": "64 hex digits" }
+{ "protocol": 2, "type": "flow.fill3d", "inputBytes": 1437840, "inputSha256": "64 hex digits" }
 ```
 
 | Type | Input file | Output file |

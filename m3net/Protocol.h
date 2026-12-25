@@ -15,7 +15,7 @@
 
 namespace M3Net
 {
-    inline constexpr int         kProtocol = 1;
+    inline constexpr int         kProtocol = 2;
     inline constexpr int         kDefaultPort = 42710;
     inline constexpr const char* kProtocolHeader = "X-Mould3r-Protocol";
     inline constexpr size_t      kMaxMessageBytes = 64 * 1024;   // a JSON message; files are apart
@@ -26,6 +26,15 @@ namespace M3Net
         std::string name;                 // what its owner called it
         std::string version;              // of the server program
         std::vector<std::string> jobs;    // the job types it runs
+        bool        paired = false;       // with whoever is asking
+    };
+
+    // Pairing: each side proves that it knows the code (Pairing.h). Both messages
+    // are the same: the app's in the request, the server's in the answer.
+    struct PairMessage
+    {
+        std::string name;                 // what this side calls itself
+        std::string proof;
     };
 
     struct JobRequest
@@ -55,12 +64,19 @@ namespace M3Net
     };
 
     std::string ToJson(const ServerInfo& v);
+    std::string ToJson(const PairMessage& v);
     std::string ToJson(const JobRequest& v);
     std::string ToJson(const JobStatus& v);
     std::string ErrorJson(const std::string& message);
 
     bool FromJson(const std::string& text, ServerInfo& v, std::string& error);
+    bool FromJson(const std::string& text, PairMessage& v, std::string& error);
     bool FromJson(const std::string& text, JobRequest& v, std::string& error);
     bool FromJson(const std::string& text, JobStatus& v, std::string& error);
     std::string ErrorFromJson(const std::string& text);   // empty if it isn't one
+
+    bool IsHash(const std::string& s);                    // 64 lower-case hex digits
+    // A name as it may be shown: no control characters, at most kMaxName bytes.
+    inline constexpr size_t kMaxName = 100;
+    std::string CleanName(const std::string& name);
 }

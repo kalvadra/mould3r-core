@@ -1,14 +1,5 @@
 // RemoteJobRunner.cpp — see RemoteJobRunner.h.
-// httplib.h first: it sets up the Windows headers.
-#ifdef _WIN32
-#  ifndef _WIN32_WINNT
-#    define _WIN32_WINNT 0x0A00
-#  endif
-#  ifndef NOMINMAX
-#    define NOMINMAX
-#  endif
-#endif
-#include "../third_party/httplib/httplib.h"
+#include "Http.h"   // first: it sets up the Windows headers
 
 #include "RemoteJobRunner.h"
 #include "Sha256.h"
@@ -32,6 +23,8 @@ namespace
     // alive, so the caller can let go of the job at any moment.
     struct Work : std::enable_shared_from_this<Work>
     {
+        std::shared_ptr<const Identity> me;
+        std::shared_ptr<std::string>    fingerprint;   // the server's
         std::string   name, host;
         int           port = 0;
         SimJob::Type  type = SimJob::Type::MeshTet;
@@ -41,7 +34,7 @@ namespace
         SimJob::Status   status;
         bool             cancel = false, done = false;
         Steady::time_point cancelledAt{};
-        httplib::Client* busy = nullptr;   // the connection a Cancel may cut
+        httplib::SSLClient* busy = nullptr;   // the connection a Cancel may cut
 
         explicit Work(const SimJob::Files& f) : files(f) {}
 
@@ -72,6 +65,8 @@ namespace
         // What the server said was wrong, or that it said nothing.
         std::string Why(const httplib::Result& r) const
         {
+            if (!r && r.error() == httplib::Error::SSLServerVerification)
+                return "What answers as " + name + " isn't the server you paired with. If it was reset or reinstalled, pair again.";
             if (!r) return NoAnswer();
             const std::string e = ErrorFromJson(r->body);
             return name + ": " + (e.empty() ? "unexpected answer (HTTP " + std::to_string(r->status) + ")." : e);
@@ -79,12 +74,12 @@ namespace
 
         void Run()
         {
-            httplib::Client c(host, port);
+            const auto conn = Connect(*me, host, port, fingerprint);
+            httplib::SSLClient& c = *conn;
             c.set_connection_timeout(5);
             c.set_read_timeout(30);
             c.set_write_timeout(30);
             c.set_keep_alive(true);
-            c.set_follow_location(false);
             { std::lock_guard<std::mutex> l(mu); busy = &c; }
             std::string id;
             Follow(c, id);
@@ -92,14 +87,14 @@ namespace
             // Whatever happened, the server needn't keep the job.
             if (!id.empty())
             {
-                httplib::Client bye(host, port);
-                bye.set_connection_timeout(2);
-                bye.set_read_timeout(5);
-                bye.Delete("/v1/jobs/" + id, Headers());
+                const auto bye = Connect(*me, host, port, fingerprint);
+                bye->set_connection_timeout(2);
+                bye->set_read_timeout(5);
+                bye->Delete("/jobs/" + id, Headers());
             }
         }
 
-        void Follow(httplib::Client& c, std::string& id)
+        void Follow(httplib::SSLClient& c, std::string& id)
         {
             // ---- Announce the job --------------------------------------------------
             Say("Connecting to " + name + "...");
@@ -112,11 +107,11 @@ namespace
             if (Cancelled()) return;
             std::string error;
             JobStatus s;
-            httplib::Result r = c.Post("/v1/jobs", Headers(), ToJson(q), "application/json");
+            httplib::Result r = c.Post("/jobs", Headers(), ToJson(q), "application/json");
             if (!r || r->status != 201) return Fail(Why(r));
             if (!FromJson(r->body, s, error)) return Fail(name + ": " + error);
             id = s.id;
-            const std::string path = "/v1/jobs/" + id;
+            const std::string path = "/jobs/" + id;
 
             // ---- Send the input ----------------------------------------------------
             {
@@ -239,7 +234,11 @@ namespace
 
 std::unique_ptr<SimJob::Job> RemoteJobRunner::Start(SimJob::Type type, const SimJob::Files& files, std::string& error)
 {
+    // (An empty fingerprint would mean "whoever answers".)
+    if (!m_me || !IsHash(m_fingerprint)) { error = "Mould3r isn't paired with " + m_name + "."; return nullptr; }
     auto w = std::make_shared<Work>(files);
+    w->me = m_me;
+    w->fingerprint = std::make_shared<std::string>(m_fingerprint);
     w->name = m_name;
     w->host = m_host;
     w->port = m_port;
@@ -264,16 +263,73 @@ std::unique_ptr<SimJob::Job> RemoteJobRunner::Start(SimJob::Type type, const Sim
     return std::make_unique<RemoteJob>(std::move(w));
 }
 
-bool RemoteJobRunner::Ask(const std::string& host, int port, ServerInfo& info, std::string& error)
+RemoteJobRunner::Answer RemoteJobRunner::Ask(const Identity& me, const std::string& host, int port, ServerInfo& info,
+                                             std::string& fingerprint, std::string& error)
 {
-    httplib::Client c(host, port);
-    c.set_connection_timeout(2);
-    c.set_read_timeout(3);
-    const httplib::Result r = c.Get("/v1/info");
-    if (!r) { error = "Nothing is answering there."; return false; }
-    if (r->status != 200 || !FromJson(r->body, info, error)) { if (error.empty()) error = "That isn't a Mould3r server."; return false; }
-    if (info.protocol == kProtocol) return true;
-    error = std::string(info.protocol > kProtocol ? "The server is newer than this Mould3r: update Mould3r."
-                                                  : "The server is older than this Mould3r: update the server.");
-    return false;
+    info = ServerInfo{};
+    const auto seen = std::make_shared<std::string>();
+    const auto c = Connect(me, host, port, seen);
+    c->set_connection_timeout(2);
+    c->set_read_timeout(3);
+    const httplib::Result r = c->Get("/info");
+    fingerprint = *seen;
+    if (!r)
+    {
+        // Something is there, but it doesn't speak this: the first version of the
+        // server had no encryption.
+        const bool there = r.error() == httplib::Error::SSLConnection || r.error() == httplib::Error::Read;
+        error = there ? "Something answers there, but not as this Mould3r expects. If it is the server, update it." : "Nothing is answering there.";
+        return there ? Answer::OtherVersion : Answer::Nobody;
+    }
+    if (r->status != 200 || !FromJson(r->body, info, error))
+    {
+        error = "That isn't a Mould3r server.";
+        return Answer::OtherVersion;
+    }
+    if (info.protocol == kProtocol) return Answer::Ok;
+    error = info.protocol > kProtocol ? "The server is newer than this Mould3r: update Mould3r."
+                                      : "The server is older than this Mould3r: update the server.";
+    return Answer::OtherVersion;
+}
+
+bool RemoteJobRunner::Pair(const Identity& me, const std::string& host, int port, const std::string& typed,
+                           const std::string& myName, Peer& server, std::string& error)
+{
+    std::string code;
+    if (!Pairing::ReadCode(typed, code)) { error = "A code has 16 letters and digits, like 7K3M-Q9TD-X2VB-84HN."; return false; }
+
+    // Whose certificate this connection shows is what both proofs are about. From
+    // here on it can't change.
+    const auto seen = std::make_shared<std::string>();
+    const auto c = Connect(me, host, port, seen);
+    c->set_connection_timeout(3);
+    c->set_read_timeout(5);
+    c->set_keep_alive(true);
+    const char* silent = "The server isn't answering. Is it started?";
+    const httplib::Headers h = { { kProtocolHeader, std::to_string(kProtocol) } };
+    if (!c->Get("/info", h) || !IsHash(*seen)) { error = silent; return false; }
+
+    PairMessage mine, theirs;
+    mine.name = CleanName(myName);
+    if (mine.name.empty()) mine.name = "Mould3r";
+    mine.proof = Pairing::Proof(code, Pairing::Side::App, *seen, me.Fingerprint(), mine.name);
+    const httplib::Result r = c->Post("/pair", h, ToJson(mine), "application/json");
+    if (!r) { error = silent; return false; }
+    if (r->status != 200)
+    {
+        error = ErrorFromJson(r->body);
+        if (error.empty()) error = "The server gave an unexpected answer (HTTP " + std::to_string(r->status) + ").";
+        return false;
+    }
+    if (!FromJson(r->body, theirs, error)) return false;
+    if (!Pairing::Same(theirs.proof, Pairing::Proof(code, Pairing::Side::Server, *seen, me.Fingerprint(), theirs.name)))
+    {
+        error = "What answered couldn't prove that it knows the code, so it isn't the server showing it. Nothing was paired.";
+        return false;
+    }
+    server.fingerprint = *seen;
+    server.name = theirs.name;
+    server.address = host + ":" + std::to_string(port);
+    server.pairedAt = (int64_t)std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    return true;
 }

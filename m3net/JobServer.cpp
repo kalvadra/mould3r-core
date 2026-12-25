@@ -1,14 +1,5 @@
 // JobServer.cpp — see JobServer.h.
-// httplib.h first: it sets up the Windows headers.
-#ifdef _WIN32
-#  ifndef _WIN32_WINNT
-#    define _WIN32_WINNT 0x0A00
-#  endif
-#  ifndef NOMINMAX
-#    define NOMINMAX
-#  endif
-#endif
-#include "../third_party/httplib/httplib.h"
+#include "Http.h"   // first: it sets up the Windows headers
 
 #include "JobServer.h"
 #include "Sha256.h"
@@ -70,6 +61,7 @@ struct JobServer::Impl
         JobStatus     status;
         JobRequest    request;
         SimJob::Files files;
+        std::string   owner, from;       // fingerprint and name of who sent it
         bool          uploading = false;
         bool          cancel = false;
         bool          gone = false;      // nobody can ask for it any more; kept only for the window's list
@@ -91,11 +83,19 @@ struct JobServer::Impl
     bool running = false, stopping = false;
     int port = 0;
 
+    std::string code;                  // open for pairing; empty: none
+    int         wrongCodes = 0;
+    std::chrono::steady_clock::time_point codeUntil{};
+
     std::mutex startStop;              // one Start / Stop at a time
     std::unique_ptr<httplib::Server> http;
     std::thread listener, queue;
 
-    Impl(SimJob::Runner& r, Options o) : runner(r), opt(std::move(o)) {}
+    Impl(SimJob::Runner& r, Options o) : runner(r), opt(std::move(o))
+    {
+        opt.name = CleanName(opt.name);
+        if (opt.name.empty()) opt.name = "Mould3r server";
+    }
 
     void Log(const std::string& s) const { if (log) log(s); }
     static std::string Short(const std::string& id) { return id.substr(0, 6); }
@@ -107,10 +107,12 @@ struct JobServer::Impl
     }
     static void Refuse(httplib::Response& res, int code, const std::string& why) { Reply(res, code, ErrorJson(why)); }
 
-    EntryPtr Find(const std::string& id) const   // mu held
+    // `owner`: who is asking; empty for our own window. Someone else's job is
+    // not there, as far as they can tell. (mu held)
+    EntryPtr Find(const std::string& id, const std::string& owner) const
     {
         const auto it = jobs.find(id);
-        return it == jobs.end() || it->second->gone ? nullptr : it->second;
+        return it == jobs.end() || it->second->gone || (!owner.empty() && owner != it->second->owner) ? nullptr : it->second;
     }
 
     // Jobs that will run before `e` (mu held).
@@ -139,6 +141,13 @@ struct JobServer::Impl
         if (stage != Stage::Finished || e.gone) e.files.RemoveOutput();
     }
 
+    bool Paired(const std::string& who) const { return who == opt.identity->Fingerprint() || opt.peers->Find(who); }
+    std::string NameOf(const std::string& who) const
+    {
+        const auto p = opt.peers->Find(who);
+        return p ? p->name : "This window";
+    }
+
     // ---- Requests ----------------------------------------------------------
     httplib::Server::HandlerResponse Gate(const httplib::Request& req, httplib::Response& res)
     {
@@ -147,13 +156,18 @@ struct JobServer::Impl
         const std::string p = ":" + std::to_string(port);
         if (host != "127.0.0.1" + p && host != "localhost" + p)
             return Refuse(res, 403, "This server only answers to this PC."), handled;
-        // Browsers mark their requests with these. /v1/info typed into the address
-        // bar is welcome (it says nothing private); a page's script never is.
-        const bool info = req.path == "/v1/info";
-        if (req.has_header("Origin") || (req.has_header("Sec-Fetch-Site") && !info))
+        if (req.has_header("Origin") || req.has_header("Sec-Fetch-Site"))   // browsers send these
             return Refuse(res, 403, "Web pages can't use this server."), handled;
+        const bool info = req.path == "/info";   // answers any version, so that they can tell
         if (!info && req.get_header_value(kProtocolHeader) != std::to_string(kProtocol))
             return Refuse(res, 400, std::string("The request needs the header ") + kProtocolHeader + ": " + std::to_string(kProtocol) + "."), handled;
+        const std::string who = PeerFingerprint(req.ssl);
+        if (who.empty()) return Refuse(res, 403, "This connection doesn't say who it is."), handled;
+        if (!info && req.path != "/pair" && !Paired(who))
+        {
+            res.set_header("Connection", "close");
+            return Refuse(res, 401, "This Mould3r isn't paired with the server."), handled;
+        }
         // Only POST and PUT carry anything.
         const bool body = req.has_header("Transfer-Encoding") || req.get_header_value_u64("Content-Length") > 0;
         if (body && req.method != "POST" && req.method != "PUT")
@@ -161,16 +175,65 @@ struct JobServer::Impl
         return httplib::Server::HandlerResponse::Unhandled;
     }
 
-    void Create(const httplib::Request&, httplib::Response& res, const httplib::ContentReader& read)
+    bool CodeOpen() const { return !code.empty() && std::chrono::steady_clock::now() < codeUntil; }   // mu held
+
+    static bool ReadMessage(const httplib::ContentReader& read, std::string& text)
     {
-        std::string text, error;
-        const bool whole = read([&](const char* d, size_t n)
+        return read([&](const char* d, size_t n)
         {
             if (text.size() + n > kMaxMessageBytes) return false;
             text.append(d, n);
             return true;
         });
-        if (!whole) return Refuse(res, 413, "The message is too long.");
+    }
+
+    void Pair(const httplib::Request& req, httplib::Response& res, const httplib::ContentReader& read)
+    {
+        std::string text, error;
+        if (!ReadMessage(read, text)) return Refuse(res, 413, "The message is too long.");
+        PairMessage m;
+        if (!FromJson(text, m, error)) return Refuse(res, 400, error);
+        const std::string who = PeerFingerprint(req.ssl), &me = opt.identity->Fingerprint();
+        PairMessage answer;
+        answer.name = opt.name;
+        std::string line;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (!CodeOpen()) return Refuse(res, 403, "No code is open. Press \"Pair an app\" in the server's window to get one.");
+            if (!Pairing::Same(m.proof, Pairing::Proof(code, Pairing::Side::App, me, who, m.name)))
+            {
+                const bool last = ++wrongCodes >= Pairing::kMaxAttempts;
+                if (last) code.clear();
+                line = std::string("Pairing: a wrong code was tried") + (last ? ". That was the last attempt, so the code is no longer valid" : "");
+            }
+            else
+            {
+                answer.proof = Pairing::Proof(code, Pairing::Side::Server, me, who, answer.name);
+                code.clear();   // good for one
+            }
+        }
+        if (!line.empty())
+        {
+            Log(line);
+            return Refuse(res, 403, "That isn't the code the server is showing. Check it, or get a new one there.");
+        }
+        Peer p;
+        p.fingerprint = who;
+        p.name = m.name;
+        p.pairedAt = (int64_t)Clock::to_time_t(Clock::now());
+        if (answer.proof.empty() || !opt.peers->Put(p, error))
+        {
+            Log("Pairing with " + m.name + " failed: " + error);
+            return Refuse(res, 500, "The server couldn't save the pairing.");
+        }
+        Log("Paired with " + m.name + " (" + Short(who) + ")");
+        Reply(res, 200, ToJson(answer));
+    }
+
+    void Create(const httplib::Request& req, httplib::Response& res, const httplib::ContentReader& read)
+    {
+        std::string text, error;
+        if (!ReadMessage(read, text)) return Refuse(res, 413, "The message is too long.");
         JobRequest r;
         if (!FromJson(text, r, error)) return Refuse(res, 400, error);
         if (std::find(opt.types.begin(), opt.types.end(), r.type) == opt.types.end())
@@ -182,15 +245,17 @@ struct JobServer::Impl
         if (!ec && space.available < r.inputBytes + ((uint64_t)1 << 30))
             return Refuse(res, 507, "The server's disk is almost full.");
 
+        const std::string who = PeerFingerprint(req.ssl), from = NameOf(who);
         JobStatus s;
         {
             std::lock_guard<std::mutex> lock(mu);
             if (stopping) return Refuse(res, 503, "The server is stopping.");
+            if (!Paired(who)) return Refuse(res, 401, "This Mould3r isn't paired with the server.");   // removed just now: see Unpair
             size_t waiting = 0;
             for (const auto& [id, j] : jobs) waiting += j->status.stage == Stage::AwaitingInput || j->status.stage == Stage::Queued;
             if (waiting >= opt.maxWaiting) return Refuse(res, 503, "The server's queue is full.");
             const std::string id = NewId();
-            auto e = std::make_shared<Entry>(Entry{ {}, r, SimJob::Files(opt.folder, "job-" + id) });
+            auto e = std::make_shared<Entry>(Entry{ {}, r, SimJob::Files(opt.folder, "job-" + id), who, from });
             e->status.id = id;
             e->status.type = r.type;
             e->created = Clock::now();
@@ -198,7 +263,7 @@ struct JobServer::Impl
             jobs[id] = e;
             s = e->status;
         }
-        Log("Job " + Short(s.id) + " accepted: " + SimJob::Info(r.type).label + ", " + Size(r.inputBytes));
+        Log("Job " + Short(s.id) + " accepted from " + from + ": " + SimJob::Info(r.type).label + ", " + Size(r.inputBytes));
         Reply(res, 201, ToJson(s));
     }
 
@@ -207,7 +272,7 @@ struct JobServer::Impl
         EntryPtr e;
         {
             std::lock_guard<std::mutex> lock(mu);
-            e = Find(req.matches[1]);
+            e = Find(req.matches[1], PeerFingerprint(req.ssl));
             if (!e) return Refuse(res, 404, "No such job.");
             if (e->status.stage != Stage::AwaitingInput || e->uploading) return Refuse(res, 409, "This job already has its input.");
             e->uploading = true;
@@ -263,7 +328,7 @@ struct JobServer::Impl
     void Get(const httplib::Request& req, httplib::Response& res)
     {
         std::lock_guard<std::mutex> lock(mu);
-        const EntryPtr e = Find(req.matches[1]);
+        const EntryPtr e = Find(req.matches[1], PeerFingerprint(req.ssl));
         if (!e) return Refuse(res, 404, "No such job.");
         e->touched = std::chrono::steady_clock::now();
         Reply(res, 200, ToJson(StatusOf(*e)));
@@ -274,7 +339,7 @@ struct JobServer::Impl
         EntryPtr e;
         {
             std::lock_guard<std::mutex> lock(mu);
-            e = Find(req.matches[1]);
+            e = Find(req.matches[1], PeerFingerprint(req.ssl));
             if (!e) return Refuse(res, 404, "No such job.");
             if (e->status.stage != Stage::Finished) return Refuse(res, 409, "This job has no result.");
             e->touched = std::chrono::steady_clock::now();
@@ -292,12 +357,12 @@ struct JobServer::Impl
             });
     }
 
-    bool CancelJob(const std::string& id, bool forget, const char* by)   // false: no such job
+    bool CancelJob(const std::string& id, bool forget, const std::string& by, const std::string& owner)   // false: no such job
     {
         std::string line;
         {
             std::lock_guard<std::mutex> lock(mu);
-            const EntryPtr e = Find(id);
+            const EntryPtr e = Find(id, owner);
             if (!e) return false;
             if (!Ended(e->status.stage))
             {
@@ -422,6 +487,7 @@ struct JobServer::Impl
     {
         std::lock_guard<std::mutex> one(startStop);
         if (running) return true;
+        if (!opt.identity || !opt.peers) { error = "The server has no network identity."; return false; }
         std::error_code ec;
         fs::create_directories(opt.folder, ec);
         if (!fs::is_directory(opt.folder, ec))
@@ -430,7 +496,8 @@ struct JobServer::Impl
             return false;
         }
 
-        auto svr = std::make_unique<httplib::Server>();
+        auto svr = MakeServer(*opt.identity);
+        if (!svr) { error = "Encryption couldn't be set up."; return false; }
         svr->set_socket_options([](socket_t s) { SetSocketOptions(s); });
         svr->set_payload_max_length((size_t)opt.maxInputBytes);
         svr->set_read_timeout(30);
@@ -442,23 +509,25 @@ struct JobServer::Impl
                                    { Refuse(r, 500, "The server had a problem with this request."); });
         svr->set_error_handler([](const httplib::Request&, httplib::Response& r)
                                { if (r.body.empty()) r.set_content(ErrorJson("Not something this server does."), "application/json"); });
-        const std::string job = "/v1/jobs/([0-9a-f]{32})";
-        svr->Get("/v1/info", [this](const httplib::Request&, httplib::Response& r)
+        const std::string job = "/jobs/([0-9a-f]{32})";
+        svr->Get("/info", [this](const httplib::Request& q, httplib::Response& r)
         {
             ServerInfo i;
             i.protocol = kProtocol;
             i.name = opt.name;
             i.version = opt.version;
             for (SimJob::Type t : opt.types) i.jobs.push_back(SimJob::Info(t).name);
+            i.paired = Paired(PeerFingerprint(q.ssl));
             Reply(r, 200, ToJson(i));
         });
-        svr->Post("/v1/jobs", [this](const httplib::Request& q, httplib::Response& r, const httplib::ContentReader& c) { Create(q, r, c); });
+        svr->Post("/pair", [this](const httplib::Request& q, httplib::Response& r, const httplib::ContentReader& c) { Pair(q, r, c); });
+        svr->Post("/jobs", [this](const httplib::Request& q, httplib::Response& r, const httplib::ContentReader& c) { Create(q, r, c); });
         svr->Put(job + "/input", [this](const httplib::Request& q, httplib::Response& r, const httplib::ContentReader& c) { Upload(q, r, c); });
         svr->Get(job, [this](const httplib::Request& q, httplib::Response& r) { Get(q, r); });
         svr->Get(job + "/result", [this](const httplib::Request& q, httplib::Response& r) { Result(q, r); });
         svr->Delete(job, [this](const httplib::Request& q, httplib::Response& r)
         {
-            if (!CancelJob(q.matches[1], true, "the client")) return Refuse(r, 404, "No such job.");
+            if (!CancelJob(q.matches[1], true, "its sender", PeerFingerprint(q.ssl))) return Refuse(r, 404, "No such job.");
             r.status = 204;
         });
 
@@ -476,6 +545,7 @@ struct JobServer::Impl
         {
             std::lock_guard<std::mutex> lock(mu);
             jobs.clear();
+            code.clear();
             stopping = false;
             running = true;
             port = got;
@@ -484,7 +554,7 @@ struct JobServer::Impl
         listener = std::thread([this] { http->listen_after_bind(); });
         queue = std::thread([this] { RunQueue(); });
         http->wait_until_ready();
-        Log("Server started on 127.0.0.1:" + std::to_string(got) + " (this PC only)");
+        Log("Server started on 127.0.0.1:" + std::to_string(got) + " (this PC only, encrypted)");
         return true;
     }
 
@@ -495,6 +565,7 @@ struct JobServer::Impl
             std::lock_guard<std::mutex> lock(mu);
             if (!running) return;
             stopping = true;
+            code.clear();
         }
         wake.notify_all();
         queue.join();        // ends the running job first
@@ -517,7 +588,7 @@ bool JobServer::Start(std::string& error) { return m->Start(error); }
 void JobServer::Stop() { m->Stop(); }
 bool JobServer::Running() const { std::lock_guard<std::mutex> lock(m->mu); return m->running && !m->stopping; }
 int  JobServer::Port() const { std::lock_guard<std::mutex> lock(m->mu); return m->port; }
-bool JobServer::Cancel(const std::string& id) { return m->CancelJob(id, false, "this window"); }
+bool JobServer::Cancel(const std::string& id) { return m->CancelJob(id, false, "this window", ""); }
 void JobServer::SetLog(std::function<void(const std::string&)> log) { m->log = std::move(log); }
 
 std::vector<JobServer::JobView> JobServer::Jobs() const
@@ -525,9 +596,39 @@ std::vector<JobServer::JobView> JobServer::Jobs() const
     std::lock_guard<std::mutex> lock(m->mu);
     std::vector<std::pair<uint64_t, JobView>> v;
     for (const auto& [id, e] : m->jobs)
-        v.push_back({ e->order, { m->StatusOf(*e), e->request.inputBytes, e->created, e->started, e->ended } });
+        v.push_back({ e->order, { m->StatusOf(*e), e->from, e->request.inputBytes, e->created, e->started, e->ended } });
     std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     std::vector<JobView> out;
     for (auto& x : v) out.push_back(std::move(x.second));
     return out;
+}
+
+std::string JobServer::OpenPairing()
+{
+    std::lock_guard<std::mutex> lock(m->mu);
+    if (!m->running || m->stopping) return {};
+    m->code = Pairing::NewCode();
+    m->wrongCodes = 0;
+    m->codeUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds((int64_t)(m->opt.codeSeconds * 1000.0));
+    return m->code;
+}
+void JobServer::ClosePairing() { std::lock_guard<std::mutex> lock(m->mu); m->code.clear(); }
+double JobServer::PairingSecondsLeft() const
+{
+    std::lock_guard<std::mutex> lock(m->mu);
+    return m->CodeOpen() ? std::chrono::duration<double>(m->codeUntil - std::chrono::steady_clock::now()).count() : 0.0;
+}
+
+bool JobServer::Unpair(const std::string& fingerprint, std::string& error)
+{
+    const std::string name = m->NameOf(fingerprint);
+    const bool saved = m->opt.peers->Remove(fingerprint, error);
+    std::vector<std::string> ids;
+    {
+        std::lock_guard<std::mutex> lock(m->mu);
+        for (const auto& [id, e] : m->jobs) if (e->owner == fingerprint && !e->gone) ids.push_back(id);
+    }
+    for (const std::string& id : ids) m->CancelJob(id, true, "removing " + name, "");
+    m->Log("Removed " + name + " (" + Impl::Short(fingerprint) + "): it has to pair again to use this server");
+    return saved;
 }
