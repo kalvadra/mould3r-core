@@ -11,9 +11,13 @@
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="$(MSBuildThisFileDirectory)JobServer.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)JobServer.cpp">
+      <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)Protocol.cpp" />
-    <ClCompile Include="$(MSBuildThisFileDirectory)RemoteJobRunner.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)RemoteJobRunner.cpp">
+      <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)Sha256.cpp" />
   </ItemGroup>
   <ItemGroup>

@@ -13,7 +13,17 @@
   <ItemGroup>
     <ClCompile Include="$(MSBuildThisFileDirectory)FeedNetwork.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)Fill3DJob.cpp" />
-    <ClCompile Include="$(MSBuildThisFileDirectory)Flow3DFill.cpp" />
+    <!-- The 3D fill solver: OpenMP, and optimised even in Debug (an unoptimised
+         AMG solve is ~30x slower), which needs /Zi instead of /ZI and no /RTC
+         for this file. -->
+    <ClCompile Include="$(MSBuildThisFileDirectory)Flow3DFill.cpp">
+      <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
+      <OpenMPSupport>true</OpenMPSupport>
+      <Optimization Condition="'$(Configuration)'=='Debug'">MaxSpeed</Optimization>
+      <BasicRuntimeChecks Condition="'$(Configuration)'=='Debug'">Default</BasicRuntimeChecks>
+      <DebugInformationFormat Condition="'$(Configuration)'=='Debug'">ProgramDatabase</DebugInformationFormat>
+      <SupportJustMyCode Condition="'$(Configuration)'=='Debug'">false</SupportJustMyCode>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)GapThermal.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)LocalJobRunner.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)MeshWorker.cpp" />
