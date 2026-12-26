@@ -5,8 +5,10 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <tuple>
+#include <utility>
 
 #include "GapThermal.h"   // Flow::MeltViscosity (tabulated Cross-WLF, no-flow cut-off)
 
@@ -70,6 +72,46 @@ namespace Flow3D
                     amgcl::amg<Backend, amgcl::coarsening::smoothed_aggregation, amgcl::relaxation::spai0>,
                     amgcl::solver::preonly<Backend>>>,
             amgcl::solver::fgmres<Backend>>;
+        // The velocities alone.
+        using VelocitySolver = amgcl::make_solver<
+            amgcl::amg<Backend, amgcl::coarsening::smoothed_aggregation, amgcl::relaxation::spai0>,
+            amgcl::solver::fgmres<Backend>>;
+
+        // Solve the flow system (velocities first, then nPressure pressure-like
+        // unknowns), starting from x. Returns the iterations and the relative
+        // residual; NaN if there is nothing to solve for.
+        std::pair<int, double> SolveFlow(ptrdiff_t rows, const std::vector<ptrdiff_t>& ptr, const std::vector<ptrdiff_t>& col,
+                                         const std::vector<double>& val, const std::vector<double>& rhs, std::vector<double>& x,
+                                         size_t nPressure, const FillSetup& S)
+        {
+            const size_t nDof = (size_t)rows, nVelocity = nDof - nPressure;
+            if (nVelocity == 0) return { 0, std::numeric_limits<double>::quiet_NaN() };
+            const auto A = std::tie(rows, ptr, col, val);
+            int iters = 0;
+            double resid = 0.0;
+            // No pressures: a full shot that has cooled until every node is held
+            // at zero (its only network node is the nozzle, whose pressure is
+            // given). AMGCL's Schur preconditioner can't take an empty pressure
+            // block: it writes to the first row of a coarse matrix without rows.
+            if (nPressure == 0)
+            {
+                VelocitySolver::params prm;
+                prm.solver.tol = S.solverTolerance;
+                prm.solver.maxiter = S.solverMaxIterations;
+                prm.solver.M = 60;
+                std::tie(iters, resid) = VelocitySolver(A, prm)(A, rhs, x);
+                return { iters, resid };
+            }
+            Solver::params prm;
+            prm.solver.tol = S.solverTolerance;
+            prm.solver.maxiter = S.solverMaxIterations;
+            prm.solver.M = 60;
+            prm.precond.adjust_p = 2;   // the Schur approximation keeps Kpu dia(Kuu)^-1 Kup whole
+            prm.precond.pmask.assign(nDof, 0);
+            for (size_t d = nVelocity; d < nDof; ++d) prm.precond.pmask[d] = 1;
+            std::tie(iters, resid) = Solver(A, prm)(A, rhs, x);
+            return { iters, resid };
+        }
 
         // Per-tet geometry.
         struct TetGeo
@@ -720,21 +762,8 @@ namespace Flow3D
                 }
                 for (int k = 0; k < nNet; ++k) if (netIdx[(size_t)k] >= 0) x[(size_t)nD(k)] = netP[(size_t)k] / sig;
 
-                Solver::params prm;
-                prm.solver.tol = S.solverTolerance;
-                prm.solver.maxiter = S.solverMaxIterations;
-                prm.solver.M = 60;
-                prm.precond.adjust_p = 2;   // the Schur approximation keeps Kpu dia(Kuu)^-1 Kup whole
-                prm.precond.pmask.assign(nDof, 0);
-                for (size_t d = nU3; d < nDof; ++d) prm.precond.pmask[d] = 1;
                 const auto tSolve = clock::now();
-                int iters = 0;
-                double resid = 0.0;
-                {
-                    auto A = std::tie(rows, ptr, col, val);
-                    Solver solve(A, prm);
-                    std::tie(iters, resid) = solve(A, rhs, x);
-                }
+                const auto [iters, resid] = SolveFlow(rows, ptr, col, val, rhs, x, nDof - nU3, S);
                 R.stats.solveSeconds += std::chrono::duration<double>(clock::now() - tSolve).count();
                 R.stats.solves += 1;
                 itersSum += iters;
@@ -1372,21 +1401,8 @@ namespace Flow3D
                         if (pIdx[i] >= 0) xp[(size_t)pD(i)] = Pn[i] / sig;
                     }
                     for (int k = 0; k < nNet; ++k) if (netIdx[(size_t)k] >= 0) xp[(size_t)nD(k)] = netP[(size_t)k] / sig;
-                    Solver::params prm;
-                    prm.solver.tol = S.solverTolerance;
-                    prm.solver.maxiter = S.solverMaxIterations;
-                    prm.solver.M = 60;
-                    prm.precond.adjust_p = 2;
-                    prm.precond.pmask.assign(nDof, 0);
-                    for (size_t d = nU3; d < nDof; ++d) prm.precond.pmask[d] = 1;
                     const auto tSolve = clock::now();
-                    int iters = 0;
-                    double resid = 0.0;
-                    {
-                        auto A = std::tie(rows, ptr, col, val);
-                        Solver solve(A, prm);
-                        std::tie(iters, resid) = solve(A, rhs, xp);
-                    }
+                    const auto [iters, resid] = SolveFlow(rows, ptr, col, val, rhs, xp, nDof - nU3, S);
                     R.stats.solveSeconds += std::chrono::duration<double>(clock::now() - tSolve).count();
                     ++R.stats.solves;
                     ++K.solves;

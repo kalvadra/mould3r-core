@@ -98,6 +98,25 @@ int main(int argc, char** argv)
         Check(SimJob::ReadProgress(SimJob::ProgressPath(out), f, t) && f >= 0.0 && f <= 1.0, name + ": progress was reported");
     }
 
+    // A full shot: the machine feeds the mesh itself, with no runners or gates in
+    // between. Once it has cooled so far that no pressure is left anywhere, only
+    // the velocities are unknown, which used to crash the solver.
+    {
+        Case c = SampleJob::Plate(true);
+        c.setup.netNodes = 1;
+        c.setup.sourceNode = 0;
+        c.setup.netNodeLabels = { "Sprue inlet" };
+        c.setup.regionNetNode = { 0 };
+        c.setup.beams.clear();
+        c.setup.pack.gateRadiusMm.clear();
+        c.setup.pack.packPressureMPa = 1.0;   // barely packed: the melt soon shrinks away from every wall
+        c.setup.pack.holdTimeS = 0.05;
+        const FillResult r = RunIsothermalFill(c.mesh, TetMesh::TetFaceNeighbours(c.mesh), c.bc, c.setup);
+        float left = -1.0f;   // the pressure at the end
+        if (r.ok && !r.framePressureMPa.empty()) for (float p : r.framePressureMPa.back()) left = std::max(left, p);
+        Check(r.ok && r.pack.ran && r.pack.ejectReached && left == 0.0f, "full shot: cooled to ejection with no pressure left: " + r.pack.message);
+    }
+
     // ---- 2. Damaged files --------------------------------------------------------
     const Case c = SampleJob::Plate(true);
     std::mt19937 rng(7);
