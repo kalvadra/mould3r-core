@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstring>
 #include <exception>
+#include <new>
 #include <string>
 #include <system_error>
 
@@ -21,6 +22,13 @@
 #  include <windows.h>
 #  include <crtdbg.h>
 #  include <cstdlib>
+#else
+#  include <cerrno>
+#  include <cstdio>
+#  include <cstdlib>
+#  include <thread>
+#  include <sys/resource.h>
+#  include <unistd.h>
 #endif
 
 #ifdef M3_HAVE_TETMESH
@@ -46,6 +54,47 @@ namespace
         _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);   // abort(): no dialog, no WER report
         _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_DEBUG);             // debug CRT: assert/error to the
         _CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_DEBUG);              // debugger, not a message box
+    }
+#else
+    // What LocalJobRunner asked for. Started by hand, there is nothing to do.
+    void ObeyRunner()
+    {
+        if (const char* text = std::getenv(WorkerEnv::kLifeline))
+        {
+            const int fd = std::atoi(text);
+            ::unsetenv(WorkerEnv::kLifeline);
+            if (fd > 2)
+                std::thread([fd]
+                {
+                    char c;
+                    ssize_t n;
+                    do n = ::read(fd, &c, 1); while (n > 0 || (n < 0 && errno == EINTR));
+                    ::_exit(1);   // the runner is gone, and with it everyone who wanted the result
+                }).detach();
+        }
+        if (const char* text = std::getenv(WorkerEnv::kMemory))
+        {
+            // RLIMIT_DATA counts what a program can really write to, as Windows'
+            // limit does. (RLIMIT_AS would also count the address space each
+            // thread sets aside and never uses.)
+            const unsigned long long most = std::strtoull(text, nullptr, 10);
+            ::unsetenv(WorkerEnv::kMemory);
+            rlimit limit = {};
+            if (most > 0 && ::getrlimit(RLIMIT_DATA, &limit) == 0 && (limit.rlim_max == RLIM_INFINITY || most < limit.rlim_max))
+            {
+                limit.rlim_cur = limit.rlim_max = (rlim_t)most;
+                ::setrlimit(RLIMIT_DATA, &limit);
+            }
+        }
+#  ifdef __linux__
+        // If the whole PC runs out all the same, the system should end this
+        // process and not the program that started it.
+        if (std::FILE* f = std::fopen("/proc/self/oom_score_adj", "w"))
+        {
+            std::fputs("500", f);
+            std::fclose(f);
+        }
+#  endif
     }
 #endif
 
@@ -96,6 +145,13 @@ namespace
             r.message = error;
             return;
         }
+#  else
+        if (m3tet_abi_version() != M3TET_ABI_VERSION)
+        {
+            r.status = TetMesh::StatusMesherMissing;
+            r.message = "libm3tetmesh.so is from a different version - rebuild it (third_party/m3tetmesh/build_linux.sh).";
+            return;
+        }
 #  endif
         M3TetParams mp;
         m3tet_default_params(&mp);
@@ -129,6 +185,8 @@ int RunMeshWorker(const std::filesystem::path& inPath, const std::filesystem::pa
 {
 #ifdef _WIN32
     SilenceCrashDialogs();
+#else
+    ObeyRunner();
 #endif
     TetMesh::JobResult r;
     TetMesh::Surface s;
@@ -159,7 +217,11 @@ int RunMeshWorker(const std::filesystem::path& inPath, const std::filesystem::pa
 #else
         r.status = TetMesh::StatusMesherMissing;
         r.message = "This build doesn't include the 3D mesher: run "
+#ifdef _WIN32
                     "third_party/m3tetmesh/build_windows.bat, then rebuild.";
+#else
+                    "third_party/m3tetmesh/build_linux.sh, then rebuild.";
+#endif
 #endif
     }
 
@@ -175,6 +237,8 @@ int RunFillWorker(const std::filesystem::path& inPath, const std::filesystem::pa
 {
 #ifdef _WIN32
     SilenceCrashDialogs();
+#else
+    ObeyRunner();
 #endif
     TetMesh::Mesh mesh;
     Flow3D::Boundary boundary;
@@ -197,6 +261,11 @@ int RunFillWorker(const std::filesystem::path& inPath, const std::filesystem::pa
         }
         else
             r.message = error;
+    }
+    catch (const std::bad_alloc&)
+    {
+        r = Flow3D::FillResult{};
+        r.message = "The solver ran out of memory. Try a coarser mesh.";
     }
     catch (const std::exception& e)
     {

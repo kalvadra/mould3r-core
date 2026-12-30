@@ -31,6 +31,21 @@ if(WIN32)
     target_link_libraries(m3core PUBLIC ws2_32 crypt32 iphlpapi)
 endif()
 
+# The 3D mesher, once third_party/m3tetmesh/build_linux.sh has built it. Without
+# it everything builds all the same, and a mesh job says that it is missing.
+set(M3_MESHER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/m3tetmesh")
+set(M3_MESHER_LIB "${M3_MESHER_DIR}/out/lib/libm3tetmesh.so" CACHE FILEPATH "The built mesher; empty: do without")
+if(EXISTS "${M3_MESHER_LIB}")
+    message(STATUS "3D mesher: ${M3_MESHER_LIB}")
+    add_library(m3tetmesh SHARED IMPORTED GLOBAL)
+    set_target_properties(m3tetmesh PROPERTIES IMPORTED_LOCATION "${M3_MESHER_LIB}")
+    target_include_directories(m3core PRIVATE "${M3_MESHER_DIR}")
+    target_compile_definitions(m3core PRIVATE M3_HAVE_TETMESH)
+    target_link_libraries(m3core PRIVATE m3tetmesh)
+else()
+    message(STATUS "3D mesher: not built (third_party/m3tetmesh/build_linux.sh)")
+endif()
+
 if(NOT PROJECT_IS_TOP_LEVEL)
     return()
 endif()

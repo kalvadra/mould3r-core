@@ -8,8 +8,7 @@
 # come from mini-gmp (below).
 # Everything is linked STATICALLY into m3tetmesh, so the DLL is all that ships.
 #
-# Windows: run build_windows.bat. Linux (development / testing):
-#   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --target m3tetmesh
+# Windows: run build_windows.bat. Linux: run build_linux.sh.
 # ============================================================================
 cmake_minimum_required(VERSION 3.28)   # FetchContent EXCLUDE_FROM_ALL
 project(m3tetmesh CXX C)

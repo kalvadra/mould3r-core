@@ -18,6 +18,10 @@ Import `m3sim\m3sim.vcxitems` and `m3net\m3net.vcxitems` in the project's `Share
 
 New `.cpp` or `.h` files must be added to the `.vcxitems` file of their folder.
 
+## Using it in a CMake project
+
+`add_subdirectory(core)` and link `m3core`. For the mesher on Linux, run `third_party/m3tetmesh/build_linux.sh` first; the build finds what it made.
+
 ## Changing it
 
 1. Commit and push the change here.

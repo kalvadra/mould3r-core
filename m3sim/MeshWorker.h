@@ -21,6 +21,10 @@
 // Windows: crash dialogs (Windows Error Reporting, CRT abort/assert boxes)
 // are suppressed for this process, so a failed mesh never pops a system
 // "Mould3r has stopped working" window at the user.
+//
+// Elsewhere: the worker does for itself what a job object does on Windows. It
+// takes a memory limit from WorkerEnv::kMemory, and ends when the program that
+// started it does (WorkerEnv::kLifeline). LocalJobRunner sets both.
 // ===========================================================================
 
 #include <filesystem>
@@ -28,6 +32,13 @@
 // The command-line switches that select a worker mode.
 inline constexpr const char* kMeshWorkerSwitch = "--mesh-worker";
 inline constexpr const char* kFillWorkerSwitch = "--fill-worker";
+
+// What LocalJobRunner tells a worker through its environment (not on Windows).
+namespace WorkerEnv
+{
+    inline constexpr const char* kLifeline = "M3_WORKER_LIFELINE";   // a descriptor; its other end closes when the runner is gone
+    inline constexpr const char* kMemory = "M3_WORKER_MEMORY";       // the most it may use, in bytes
+}
 
 // Returns the process exit code (TetMesh::Status of the run, or 11 if the job
 // file couldn't be read / the result couldn't be written).

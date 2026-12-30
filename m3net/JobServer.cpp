@@ -147,7 +147,7 @@ struct JobServer::Impl
     std::string NameOf(const std::string& who) const
     {
         const auto p = opt.peers->Find(who);
-        return p ? p->name : "This window";
+        return p ? p->name : "This server";
     }
 
     // ---- Requests ----------------------------------------------------------
@@ -197,7 +197,7 @@ struct JobServer::Impl
         std::string line;
         {
             std::lock_guard<std::mutex> lock(mu);
-            if (!CodeOpen()) return Refuse(res, 403, "No code is open. Press \"Pair an app\" in the server's window to get one.");
+            if (!CodeOpen()) return Refuse(res, 403, "No code is open. Get a new one at the server.");
             if (!Pairing::Same(m.proof, Pairing::Proof(code, Pairing::Side::App, me, who, m.name)))
             {
                 const bool last = ++wrongCodes >= Pairing::kMaxAttempts;
@@ -593,7 +593,7 @@ bool JobServer::Start(std::string& error) { return m->Start(error); }
 void JobServer::Stop() { m->Stop(); }
 bool JobServer::Running() const { std::lock_guard<std::mutex> lock(m->mu); return m->running && !m->stopping; }
 int  JobServer::Port() const { std::lock_guard<std::mutex> lock(m->mu); return m->port; }
-bool JobServer::Cancel(const std::string& id) { return m->CancelJob(id, false, "this window", ""); }
+bool JobServer::Cancel(const std::string& id) { return m->CancelJob(id, false, "the server's owner", ""); }
 void JobServer::SetLog(std::function<void(const std::string&)> log) { m->log = std::move(log); }
 
 std::vector<JobServer::JobView> JobServer::Jobs() const

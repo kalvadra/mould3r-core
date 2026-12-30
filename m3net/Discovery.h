@@ -27,8 +27,8 @@ namespace M3Net
     // Always this UDP port, whatever TCP port a server uses.
     inline constexpr int kDiscoveryPort = kDefaultPort;
 
-    // This PC's own IPv4 addresses on networks that are up. On Windows, those with
-    // a router come first: the others are often only for virtual machines.
+    // This PC's own IPv4 addresses on networks that are up. Those with a router
+    // come first: the others are often only for virtual machines or containers.
     struct Nic
     {
         std::string address, broadcast;   // broadcast: empty if the network has none

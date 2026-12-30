@@ -12,8 +12,10 @@
 #else
 #include <cerrno>
 #include <csignal>
+#include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <unistd.h>
 extern char** environ;
 #endif
 
@@ -21,6 +23,9 @@ extern char** environ;
 #include <cstring>
 #include <system_error>
 #include <utility>
+#include <vector>
+
+#include "MeshWorker.h"
 
 namespace fs = std::filesystem;
 
@@ -43,7 +48,7 @@ namespace
         Process(const Process&) = delete;
         Process& operator=(const Process&) = delete;
 
-        bool Start(const fs::path& exe, const char* sw, const fs::path& in, const fs::path& out, void* jobObject, std::string& why)
+        bool Start(const fs::path& exe, const char* sw, const fs::path& in, const fs::path& out, void* jobObject, uint64_t, std::string& why)
         {
             // Quotes are all these need: a Windows path can't contain one, and
             // none of these ends in a backslash.
@@ -109,14 +114,58 @@ namespace
     {
     public:
         Process() = default;
+        ~Process() { if (m_lifeline >= 0) ::close(m_lifeline); }
         Process(const Process&) = delete;
         Process& operator=(const Process&) = delete;
 
-        bool Start(const fs::path& exe, const char* sw, const fs::path& in, const fs::path& out, void*, std::string& why)
+        bool Start(const fs::path& exe, const char* sw, const fs::path& in, const fs::path& out, void*, uint64_t maxMemory, std::string& why)
         {
+            // The lifeline: a pipe nobody writes to. We hold one end, the worker
+            // watches the other. When this program ends, even by a crash, the system
+            // closes our end, and the worker sees that and ends too (MeshWorker.cpp).
+            // Both ends close on exec, so no other worker keeps this one's open; 10
+            // and up, clear of the number the worker gets it as.
+            int ends[2];
+            if (::pipe(ends) != 0) { why = std::strerror(errno); return false; }
+            const int watched = ::fcntl(ends[0], F_DUPFD_CLOEXEC, 10);
+            m_lifeline = ::fcntl(ends[1], F_DUPFD_CLOEXEC, 10);
+            ::close(ends[0]);
+            ::close(ends[1]);
+            if (watched < 0 || m_lifeline < 0)
+            {
+                why = std::strerror(errno);
+                if (watched >= 0) ::close(watched);
+                return false;
+            }
+
             std::string a[4] = { exe.string(), sw, in.string(), out.string() };
             char* argv[] = { a[0].data(), a[1].data(), a[2].data(), a[3].data(), nullptr };
-            const int e = ::posix_spawn(&m_pid, a[0].c_str(), nullptr, nullptr, argv, environ);
+            std::string lifeline = std::string(WorkerEnv::kLifeline) + "=" + std::to_string(kLifelineFd);
+            std::string memory = std::string(WorkerEnv::kMemory) + "=" + std::to_string(maxMemory);
+            std::vector<char*> env;
+            for (char** e = environ; e && *e; ++e) env.push_back(*e);
+            env.push_back(lifeline.data());
+            if (maxMemory > 0) env.push_back(memory.data());
+            env.push_back(nullptr);
+
+            posix_spawn_file_actions_t files;
+            ::posix_spawn_file_actions_init(&files);
+            ::posix_spawn_file_actions_addopen(&files, 0, "/dev/null", O_RDONLY, 0);
+            ::posix_spawn_file_actions_addopen(&files, 1, "/dev/null", O_WRONLY, 0);
+            ::posix_spawn_file_actions_adddup2(&files, watched, kLifelineFd);
+            // Its own process group, so Ctrl+C in a terminal reaches this program and
+            // not the worker; and none of the signals we may have blocked.
+            posix_spawnattr_t attr;
+            ::posix_spawnattr_init(&attr);
+            sigset_t none;
+            ::sigemptyset(&none);
+            ::posix_spawnattr_setsigmask(&attr, &none);
+            ::posix_spawnattr_setpgroup(&attr, 0);
+            ::posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK);
+            const int e = ::posix_spawn(&m_pid, a[0].c_str(), &files, &attr, argv, env.data());
+            ::posix_spawnattr_destroy(&attr);
+            ::posix_spawn_file_actions_destroy(&files);
+            ::close(watched);
             if (e != 0) why = std::strerror(e);
             return e == 0;
         }
@@ -127,8 +176,16 @@ namespace
 
         std::string HowItEnded() const
         {
-            char text[80];
-            if (m_signal) std::snprintf(text, sizeof(text), "stopped by signal %d", m_signal);
+            char text[96];
+            const char* what = "";
+            switch (m_signal)
+            {
+            case SIGSEGV: case SIGBUS: what = ": access violation"; break;
+            case SIGABRT:              what = ": it gave up, often for lack of memory"; break;
+            case SIGKILL:              what = ": perhaps by the system, short of memory"; break;
+            default: break;
+            }
+            if (m_signal) std::snprintf(text, sizeof(text), "stopped by signal %d%s", m_signal, what);
             else std::snprintf(text, sizeof(text), "exited without writing a result, exit code %d", m_exitCode);
             return text;
         }
@@ -146,7 +203,9 @@ namespace
             return true;
         }
 
+        static constexpr int kLifelineFd = 3;
         pid_t m_pid = -1;
+        int   m_lifeline = -1;
         bool  m_ended = false;
         int   m_exitCode = 0, m_signal = 0;
     };
@@ -166,9 +225,9 @@ namespace
             m_process.Kill();
             m_process.Wait();
         }
-        bool Start(const fs::path& exe, void* jobObject, std::string& why)
+        bool Start(const fs::path& exe, void* jobObject, uint64_t maxMemory, std::string& why)
         {
-            return m_started = m_process.Start(exe, SimJob::Info(m_type).workerSwitch, m_files.in, m_files.out, jobObject, why);
+            return m_started = m_process.Start(exe, SimJob::Info(m_type).workerSwitch, m_files.in, m_files.out, jobObject, maxMemory, why);
         }
 
         SimJob::Status Poll() override
@@ -207,7 +266,7 @@ namespace
     };
 } // namespace
 
-LocalJobRunner::LocalJobRunner(fs::path executable, uint64_t maxMemoryBytes) : m_exe(std::move(executable))
+LocalJobRunner::LocalJobRunner(fs::path executable, uint64_t maxMemoryBytes) : m_exe(std::move(executable)), m_maxMemory(maxMemoryBytes)
 {
 #ifdef _WIN32
     // KILL_ON_JOB_CLOSE: the system closes the handle when this program ends,
@@ -224,8 +283,6 @@ LocalJobRunner::LocalJobRunner(fs::path executable, uint64_t maxMemoryBytes) : m
         ::SetInformationJobObject(j, JobObjectExtendedLimitInformation, &li, sizeof(li));
         m_jobObject = j;
     }
-#else
-    (void)maxMemoryBytes;
 #endif
 }
 
@@ -240,7 +297,7 @@ std::unique_ptr<SimJob::Job> LocalJobRunner::Start(SimJob::Type type, const SimJ
 {
     auto job = std::make_unique<LocalJob>(type, files);
     std::string why;
-    if (!job->Start(m_exe, m_jobObject, why))
+    if (!job->Start(m_exe, m_jobObject, m_maxMemory, why))
     {
         error = std::string("Couldn't start the ") + SimJob::Info(type).label + " worker (" + Utf8(m_exe) + "): " + why + ".";
         return nullptr;

@@ -28,7 +28,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <fstream>
 #include <random>
+#include <set>
+#include <sstream>
 
 #include <nlohmann/json.hpp>
 
@@ -144,10 +147,22 @@ namespace M3Net
                     add((uint32_t)((const sockaddr_in*)u->Address.lpSockaddr)->sin_addr.s_addr, (int)u->OnLinkPrefixLength);
         }
 #else
+        // The networks with a router, as the kernel lists them (Linux): a line whose
+        // destination is 0. Elsewhere there is no such file, and no order.
+        std::set<std::string> routed;
+        std::ifstream routes("/proc/net/route");
+        for (std::string line; std::getline(routes, line);)
+        {
+            std::istringstream words(line);
+            std::string name, destination;
+            if (words >> name >> destination && destination == "00000000") routed.insert(name);
+        }
         ifaddrs* all = nullptr;
         if (::getifaddrs(&all) != 0) return out;
+        for (const bool router : { true, false })
         for (const ifaddrs* n = all; n; n = n->ifa_next)
         {
+            if (router != (n->ifa_name && routed.count(n->ifa_name))) continue;
             if (!n->ifa_addr || !n->ifa_netmask || n->ifa_addr->sa_family != AF_INET) continue;
             if (!(n->ifa_flags & IFF_UP) || (n->ifa_flags & IFF_LOOPBACK)) continue;
             uint32_t mask = ntohl(((const sockaddr_in*)n->ifa_netmask)->sin_addr.s_addr);

@@ -20,6 +20,12 @@
 #include <random>
 #include <thread>
 
+#ifndef _WIN32
+#include <csignal>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #include "Fill3DJob.h"
 #include "LocalJobRunner.h"
 #include "MeshWorker.h"
@@ -71,6 +77,17 @@ int main(int argc, char** argv)
         const std::string sw = fs::path(argv[1]).string();
         if (sw == kFillWorkerSwitch) return RunFillWorker(argv[2], argv[3]);
         if (sw == kMeshWorkerSwitch) return RunMeshWorker(argv[2], argv[3]);
+#ifndef _WIN32
+        if (sw == "--die")   // section 3: start a job, and be killed while it runs
+        {
+            LocalJobRunner runner(fs::absolute(argv[0]));
+            SimJob::Files files(fs::path(argv[2]), argv[3]);
+            std::string why;
+            const auto j = runner.Start(SimJob::Type::Fill3D, files, why);
+            while (j && j->Poll().fraction <= 0.0 && !SimJob::Ended(j->Poll().state)) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            ::kill(::getpid(), SIGKILL);
+        }
+#endif
         return 99;
     }
     const fs::path dir = argc > 1 ? fs::absolute(argv[1]) : fs::absolute("fill-job-test");
@@ -269,6 +286,44 @@ int main(int argc, char** argv)
         unsetenv("FILL_JOB_TEST_CRASH");
 #endif
     }
+#ifndef _WIN32
+    {
+        // Killing the program that started a job ends the job too. (On Windows the
+        // job object sees to it.)
+        const pid_t p = ::fork();
+        if (p == 0)
+        {
+            ::execl(exe.c_str(), exe.c_str(), "--die", job.in.parent_path().c_str(), "job-1", (char*)nullptr);
+            ::_exit(98);
+        }
+        int status = 0;
+        ::waitpid(p, &status, 0);
+        double f0 = 0.0, f1 = 0.0, x = 0.0;
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        const bool began = SimJob::ReadProgress(SimJob::ProgressPath(job.out), f0, x);
+        std::this_thread::sleep_for(std::chrono::milliseconds(800));
+        SimJob::ReadProgress(SimJob::ProgressPath(job.out), f1, x);
+        Check(WIFSIGNALED(status) && began && f0 == f1 && f1 < 1.0 && !fs::exists(job.out), "runner, killed: its job ended with it, at " + std::to_string(f1));
+        job.RemoveOutput();
+    }
+#endif
+#ifdef __linux__   // (the test itself: Windows has the same limit)
+    {
+        // Far too little memory: the job says so, and nothing else suffers.
+        LocalJobRunner poor(exe, (uint64_t)12 << 20);
+        auto j = poor.Start(SimJob::Type::Fill3D, job, err);
+        const SimJob::Status st = finish(*j);
+        std::string said = st.detail;
+        const bool refused = st.state == State::Failed || (ReadFillOutput(job.out, c.mesh, c.bc, c.setup, r, said) ? !r.ok : true);
+        if (said.empty()) said = r.message;
+        Check(refused, "runner, 12 MB of memory: " + said);
+        job.RemoveOutput();
+        LocalJobRunner rich(exe, (uint64_t)2 << 30);
+        j = rich.Start(SimJob::Type::Fill3D, job, err);
+        Check(finish(*j).state == State::Finished && ReadFillOutput(job.out, c.mesh, c.bc, c.setup, r, err) && r.ok, "runner, 2 GB of memory: finished " + err);
+        job.RemoveOutput();
+    }
+#endif
     {
         LocalJobRunner nowhere(dir / "no-such-program.exe");
         err.clear();
